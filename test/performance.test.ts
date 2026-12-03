@@ -205,38 +205,15 @@ describe("Performance tests", () => {
     expect((result2 as Tuple[]).length).toBe(15);
   });
 
-  it("benefits from parse tree caching on repeated queries", () => {
-    const datum = new TTTDataInstance();
-    const evaluatorUtil = new SimpleGraphQueryEvaluator(datum);
-
-    const query = "{ i, i2 : Int | @num:i2 = multiply[@num:i, 2]}";
-    
-    // Evaluate the query multiple times to get stable timings
-    const timings: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const start = performance.now();
-      const result = evaluatorUtil.evaluateExpression(query);
-      const elapsed = performance.now() - start;
-      timings.push(elapsed);
-      
-      // Verify result is correct
-      expect(areEquivalentTupleArrays(result, [
-        [ -4, -8 ], [ -3, -6 ], [ -2, -4 ], [ -1, -2 ],
-        [ 0, 0 ], [ 1, 2 ], [ 2, 4 ], [ 3, 6 ]
-      ])).toBe(true);
+  it("parses a repeated query only once, including after data invalidation", () => {
+    const evaluator = new SimpleGraphQueryEvaluator(new TTTDataInstance());
+    const parse = jest.spyOn(evaluator, "getExpressionParseTree");
+    const query = "{i: Int | i > 4}";
+    for (let i = 0; i < 3; i++) {
+      expect(evaluator.evaluateExpression(query)).toEqual([[5], [6], [7]]);
+      evaluator.invalidate();
     }
-    
-    // The average of later evaluations should be faster than the first
-    // (due to parse tree caching and JIT warm-up)
-    const firstTime = timings[0];
-    const avgLaterTimes = timings.slice(1).reduce((a, b) => a + b, 0) / 4;
-    
-    // All evaluations should complete in reasonable time
-    timings.forEach(t => expect(t).toBeLessThan(500));
-    
-    // Later evaluations should generally be faster (allowing for high variance in CI)
-    // The benefit comes from parse tree caching which is substantial
-    expect(avgLaterTimes).toBeLessThan(firstTime * 2);
+    expect(parse).toHaveBeenCalledTimes(1);
   });
 
   it("handles nested quantifiers with numeric operations efficiently", () => {

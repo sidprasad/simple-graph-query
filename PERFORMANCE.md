@@ -1,12 +1,112 @@
 # Performance Improvements
 
-This document describes the performance optimizations implemented in the simple-graph-query evaluator.
+## Browser measurements through spytial-core
 
-## Overview
+A sparse graph with 300 nodes and 900 edges exposes two different costs. A
+membership comprehension tests all 90,000 ordered pairs. A domain and range
+restriction visits the existing edges and produces the same 900 pairs on this
+graph. The wrapper caches complete results, so timing a repeated selector
+alone hides both costs.
 
-The evaluator is designed to be stateless and functional, making it inherently suitable for optimization through caching and efficient data structures. The optimizations focus on reducing algorithmic complexity while maintaining correctness.
+| Selector | Before | After | Result |
+| --- | ---: | ---: | --- |
+| `some x, y: Node \| x = y` | 5.0 ms | 1.6 ms | true on the first binding |
+| `some x, y: Int \| x < y` | 1.8 ms | 0.9 ms | true on the second candidate |
+| `{x, y: Node \| x->y in edge}` | 454 ms | 255 ms | 900 pairs |
+| `(Node <: edge) :> Node` | 0.8 ms | 0.8 ms | same 900 pairs |
+| `{x, y: Node \| y.id = add[x.id, 1]}` | 475 ms | 275 ms | 299 pairs |
+| `^edge` | 13.1 ms | 12.9 ms | 90,000 pairs |
 
-## Optimizations Implemented
+Measured on an Apple M1 in headless Chromium 159. Each cell is the median of
+five first evaluations on fresh wrappers after one warm-up. Timing covers
+`SGraphQueryEvaluator.evaluate`, with the data instance and wrapper already
+initialized. The baseline is SGQ commit `530d72f`, which already includes
+the quantifier caches. Both builds used the same `spytial-core` wrapper
+(`d68af25`), JSONDataInstance and `spytial-py` iframe helper (`cd0f265`).
+The data and selectors follow the [benchmark fixture](scripts/benchmarks.mjs).
+These are synthetic selector timings. A layout pass also runs work outside
+the evaluator.
+
+Two evaluator changes account for the before/after comparison. Quantifiers
+and comprehensions now request one binding at a time. An early exit stops
+the generic product or the numeric comparison generator, and Boolean
+quantifiers retain a match count. A Node CPU profile of the membership query
+also showed ANTLR visitor dispatch and child lookup among the hottest
+functions. The evaluator now remembers the end of each chain of single-child
+precedence rules and dispatches directly to the operator or operand.
+
+### Where to spend the next performance effort
+
+1. **Plan sparse comprehensions from their input relation.** Authors can already
+   use the restriction expression above for a binary edge relation between two
+   unary domains. An automatic rewrite would need to preserve tuple order where
+   callers observe it, set semantics, shadowing and the diagnostics produced
+   when a domain is empty. For the existing matrix workload, the analogous
+   experiment is to group cells by row before comparing columns.
+2. **Measure the cost of per-binding memoization.** After the membership query,
+   the `visitExpr` cache held 90,000 distinct entries for its body. A repeat of
+   the whole query hits the outer cache. Try skipping or bounding cache entries
+   for bodies that use every loop variable, while keeping joins or expressions
+   that depend on just one variable reusable. Compare retained heap, first
+   evaluation time and nested queries that genuinely reuse bindings.
+3. **Offer parallelism at a batch boundary.** In the same iframe, a prototype
+   evaluated the membership and arithmetic selectors in 535 ms sequentially
+   and 304 ms with two persistent dedicated workers (medians of five batches).
+   The parallel timing includes sending a fresh plain graph snapshot to each
+   worker, constructing its wrapper and returning both complete results.
+   Starting both workers took a separate 87 ms in this run. A candidate core
+   API is an optional asynchronous batch over independent selectors, with
+   one snapshot per worker per graph revision. Keep synchronous `evaluate`
+   available to existing layout callers. Measure batch latency, main-thread
+   responsiveness and memory on real selector batches before choosing a pool size.
+4. **Give Wasm a specific kernel to beat.** Closure over integer atom IDs and
+   typed adjacency arrays is a candidate for a single-threaded prototype.
+   Include ID encoding, module startup and conversion back to public tuples in
+   the timing. Here JS produced 90,000 closure pairs in about 13 ms. The slower
+   membership query spends most of its time evaluating candidates that a
+   relational plan can avoid. The measurements above cover JS and workers.
+
+### Notebook and webview compatibility
+
+The library and wrapper continue to evaluate synchronously in JavaScript. In
+the sandboxed `srcdoc` produced by `spytial-py`, Chromium ran a Blob worker and
+compiled a minimal single-threaded Wasm module. The frame reported
+`crossOriginIsolated === false` and had no `SharedArrayBuffer` constructor.
+With a policy allowing inline scripts while blocking workers and Wasm
+compilation, the wrapper still evaluated all six selectors, replayed a cached
+diagnostic, returned an error result and accepted a replacement graph.
+This exercised Chromium's iframe implementation. JupyterLab, VS Code and
+Safari hosts can impose their own policies.
+
+A worker backend needs a plain snapshot because `IDataInstance` exposes
+methods. Return values and diagnostics together so cache hits can replay
+warnings. Probe worker startup or Wasm compilation in the destination and
+fall back to the JS evaluator if either fails. VS Code documents specific URL
+and import constraints for webview workers, and CSP governs Wasm compilation.
+[VS Code webview workers](https://code.visualstudio.com/api/extension-guides/webview#using-web-workers)
+· [Content Security Policy](https://www.w3.org/TR/CSP3/#can-compile-wasm-bytes)
+
+### Reproducing and guarding performance
+
+- Run `npm run bench -- 300` for Node. Add a query name such as
+  `quant2_member` or `restrict` to isolate one selector.
+- Run `npm run build` and `npm run serve`, then open
+  [the browser benchmark](http://localhost:8080/scripts/bench.html?nodes=300).
+  Add `&query=quant2_member` to run one case. This page times the SGQ bundle
+  directly. Both runners report uncached parsing, first evaluation on a fresh
+  instance of the evaluator, and a separate repeated-query cache hit.
+- CI evaluates first-witness queries with 2,000 nodes (four million possible
+  ordered pairs) in a Node process with a 64 MiB old-space limit. It covers
+  both the generic and numeric generators. Jest checks precedence dispatch
+  counts, parse reuse, binding order, multiplicities and diagnostic behavior.
+- After building, `node scripts/check-browser.mjs` loads the shipped bundle in
+  an offline Chromium iframe with the restrictive policy above. Set
+  `CHROME_BIN` to a local Chrome executable if it is not named `google-chrome`.
+  This check also runs on the Node 20 CI job.
+
+## Earlier evaluator optimizations
+
+The sections below record previous implementations and measurements.
 
 ### 1. Tuple Comparison Operations (O(n²) → O(n))
 
@@ -221,14 +321,6 @@ New performance tests were added in `test/performance.test.ts` to validate the o
 - **Multiple set comprehensions**: Complete in < 500ms with optimized cartesian products
 
 ## Future Optimization Opportunities
-
-### Parallelism
-Since the evaluator is stateless, several operations could benefit from parallelism:
-- Quantifier evaluation over independent bindings
-- Set operations on large tuple arrays
-- Independent sub-expression evaluation
-
-However, JavaScript's single-threaded nature limits these optimizations without Web Workers or worker threads, which would add complexity.
 
 ### Smarter Caching
 - Cache at more granular levels (individual operations)
@@ -532,6 +624,5 @@ machine, best of three, fresh evaluator per run):
 | `{x: Node \| some x.(^edge)}` | 460 ms | 50 ms |
 | `all x: Node \| x.edge in Node` | 38 ms | 6 ms |
 
-What remains in the two-variable comprehensions is per-binding interpreter
-overhead: building the cache key in `visitExpr`, walking the precedence chain,
-and materializing the full product in `getCombinations`.
+The browser measurements above revisit the per-binding costs that remained after
+these cache changes.

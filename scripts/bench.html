@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Simple Graph Query browser benchmark</title>
+<h1>Evaluator benchmark</h1>
+<pre id="results"></pre>
+<script src="../dist/simple-graph-query.bundle.js"></script>
+<script type="module">
+  import { runBenchmarks } from "./benchmarks.mjs";
+
+  const output = document.querySelector("#results");
+  const log = line => output.append(line + "\n");
+  const params = new URLSearchParams(location.search);
+  log(navigator.userAgent);
+  try {
+    runBenchmarks(SimpleGraphQuery.SimpleGraphQueryEvaluator,
+      Number(params.get("nodes") ?? 300), params.get("query"), log);
+  } catch (error) {
+    log(String(error));
+    throw error;
+  }
+</script>
+</html>
