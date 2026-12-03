@@ -1,6 +1,9 @@
 import { AbstractParseTreeVisitor } from "antlr4ts/tree/AbstractParseTreeVisitor";
+import { ParserRuleContext } from "antlr4ts/ParserRuleContext";
+import { cartesianProduct } from "./cartesianProduct";
 import { ForgeVisitor } from "./forge-antlr/ForgeVisitor";
 import {
+  ForgeParser,
   ExprContext,
   Expr1Context,
   Expr1_5Context,
@@ -272,27 +275,8 @@ function deduplicateTuples(tuples: Tuple[]): Tuple[] {
   return deduplicateConcat([tuples]);
 }
 
-function getCombinations(arrays: Tuple[][]): Tuple[] {
-  // first, turn each string[][] into a string[] by flattening
-  const valueSets: SingleValue[][] = arrays.map((tuple) => tuple.flat());
-
-  // Early exit for empty arrays
-  if (valueSets.length === 0) return [[]];
-  if (valueSets.some(arr => arr.length === 0)) return [];
-
-  // Iterative approach for better performance on large cartesian products
-  let result: Tuple[] = [[]];
-  for (const valueSet of valueSets) {
-    const newResult: Tuple[] = [];
-    for (const existing of result) {
-      for (const value of valueSet) {
-        newResult.push([...existing, value]);
-      }
-    }
-    result = newResult;
-  }
-
-  return result;
+function getCombinations(domains: Tuple[][]): Iterable<Tuple> {
+  return cartesianProduct(domains.map(domain => domain.flat()));
 }
 
 function transitiveClosure(pairs: Tuple[]): Tuple[] {
@@ -489,6 +473,9 @@ export function unquoteStringLiteral(text: string): string {
 export class ForgeExprEvaluator
   extends AbstractParseTreeVisitor<EvalResult>
   implements ForgeVisitor<EvalResult> {
+  // Single-child precedence rules forward their only operand. Remember where
+  // each chain ends so repeated bindings dispatch directly to its operator.
+  private precedenceTargets = new WeakMap<ParseTree, ParseTree>();
   private environmentStack: Environment[];
   private freeVariableFinder: ForgeExprFreeVariableFinder;
   private freeVariables: FreeVariables;
@@ -880,6 +867,19 @@ export class ForgeExprEvaluator
    * that make up the precedence chain do no work of their own.
    */
   visit(tree: ParseTree): EvalResult {
+    if (tree.childCount === 1) {
+      const target = this.precedenceTargets.get(tree);
+      if (target) {
+        tree = target;
+      } else {
+        const start = tree;
+        while (tree instanceof ParserRuleContext && tree.childCount === 1 &&
+               tree.ruleIndex >= ForgeParser.RULE_expr1 && tree.ruleIndex <= ForgeParser.RULE_expr17) {
+          tree = tree.getChild(0);
+        }
+        if (tree !== start) this.precedenceTargets.set(start, tree);
+      }
+    }
     if (tree.childCount > 1 && !(tree instanceof ExprContext)) {
       const freeVars = this.freeVariables.get(tree);
       if (freeVars !== undefined && freeVars.size === 0) {
@@ -1122,7 +1122,7 @@ export class ForgeExprEvaluator
       // whose result depends on the existence of a *falsifying* binding. If we
       // discard the falsifying bindings, `all` never sees a counterexample and
       // returns `!foundFalse === true` unconditionally. So exclude `all`.
-      let product: Tuple[];
+      let product: Iterable<Tuple>;
       let useOptimizedPath = false;
 
       const isAllQuantifier = ctx.quant()!.ALL_TOK() !== undefined;
@@ -1142,7 +1142,7 @@ export class ForgeExprEvaluator
         product = getCombinations(quantifiedSets);
       }
 
-      const result: Tuple[] = [];
+      let matches = 0;
 
       let foundTrue = false;
       let foundFalse = false;
@@ -1154,8 +1154,7 @@ export class ForgeExprEvaluator
       };
       this.environmentStack.push(quantDeclEnv);
 
-      for (let i = 0; i < product.length; i++) {
-        const tuple = product[i];
+      for (const tuple of product) {
         if (isDisjoint) {
           // the elements of the tuple must be different
           let tupleDisjoint = true;
@@ -1193,7 +1192,7 @@ export class ForgeExprEvaluator
         }
         
         if (barExprValue) {
-          result.push(tuple);
+          matches++;
           foundTrue = true;
         } else {
           foundFalse = true;
@@ -1214,7 +1213,7 @@ export class ForgeExprEvaluator
         }
         if (ctx.quant()!.mult()) {
           const multExpr = ctx.quant()!.mult()!;
-          if (multExpr.LONE_TOK() && result.length > 1) {
+          if (multExpr.LONE_TOK() && matches > 1) {
             this.environmentStack.pop();
             const value = false;
             this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
@@ -1226,13 +1225,13 @@ export class ForgeExprEvaluator
             this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
             return value;
           }
-          if (multExpr.ONE_TOK() && result.length > 1) {
+          if (multExpr.ONE_TOK() && matches > 1) {
             this.environmentStack.pop();
             const value = false;
             this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
             return value;
           }
-          if (multExpr.TWO_TOK() && result.length > 2) {
+          if (multExpr.TWO_TOK() && matches > 2) {
             this.environmentStack.pop();
             const value = false;
             this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
@@ -1254,7 +1253,7 @@ export class ForgeExprEvaluator
       } else if (ctx.quant()!.mult()) {
         const multExpr = ctx.quant()!.mult()!;
         if (multExpr.LONE_TOK()) {
-          const value = result.length <= 1;
+          const value = matches <= 1;
           this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
           return value;
         } else if (multExpr.SOME_TOK()) {
@@ -1262,11 +1261,11 @@ export class ForgeExprEvaluator
           this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
           return value;
         } else if (multExpr.ONE_TOK()) {
-          const value = result.length === 1;
+          const value = matches === 1;
           this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
           return value;
         } else if (multExpr.TWO_TOK()) {
-          const value = result.length === 2;
+          const value = matches === 2;
           this.cacheResult(ctx, freeVarsKey, value, diagnosticsBefore);
           return value;
         }
@@ -2296,7 +2295,7 @@ export class ForgeExprEvaluator
       // Try to optimize numeric comparisons (same optimization as in quantifiers)
       // Note: Set comprehensions don't support the 'disj' keyword, so we don't check for it here.
       // Quantifiers do support 'disj', so they check !isDisjoint before optimizing.
-      let product: Tuple[];
+      let product: Iterable<Tuple>;
       let useOptimizedPath = false;
       
       if (varNames.length >= 2 && areAllNumericSets(quantifiedSets)) {
@@ -2324,8 +2323,7 @@ export class ForgeExprEvaluator
       };
       this.environmentStack.push(quantDeclEnv);
 
-      for (let i = 0; i < product.length; i++) {
-        const tuple = product[i];
+      for (const tuple of product) {
         // Update environment values in place
         for (let j = 0; j < varNames.length; j++) {
           quantDeclEnv.env[varNames[j]] = tuple[j];

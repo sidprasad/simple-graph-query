@@ -1,5 +1,6 @@
 import { ExprContext } from "./forge-antlr/ForgeParser";
-import { Tuple, SingleValue } from "./ForgeExprEvaluator";
+import { cartesianProduct } from "./cartesianProduct";
+import type { Tuple, SingleValue } from "./ForgeExprEvaluator";
 
 /**
  * Analyzes set comprehension constraints to detect simple numeric comparison patterns
@@ -97,11 +98,11 @@ function extractNumbers(tuples: Tuple[]): number[] {
  * @param pattern The detected numeric comparison pattern
  * @returns Only the tuples that satisfy the constraint
  */
-export function generateOptimizedNumericCombinations(
+export function* generateOptimizedNumericCombinations(
   varNames: string[],
   quantifiedSets: Tuple[][],
   pattern: NumericConstraintPattern
-): Tuple[] {
+): Generator<Tuple> {
   // Map variable names to their indices and value sets
   const varIndexMap = new Map<string, number>();
   varNames.forEach((name, idx) => {
@@ -134,79 +135,34 @@ export function generateOptimizedNumericCombinations(
     }
   }
   
-  const result: Tuple[] = [];
-  
-  // Generate combinations based on the comparison type
-  const generatePairs = (compareFunc: (a: number, b: number) => boolean) => {
-    for (const leftVal of leftNumbers) {
-      for (const rightVal of rightNumbers) {
-        if (compareFunc(leftVal, rightVal)) {
-          // This pair satisfies the constraint
-          // Now combine with all other variables if any
-          if (otherVars.length === 0) {
-            // Simple case: only two variables
-            const tuple: SingleValue[] = new Array(varNames.length);
-            tuple[leftIdx] = leftVal;
-            tuple[rightIdx] = rightVal;
-            result.push(tuple);
-          } else {
-            // Need to generate cartesian product with other variables
-            const otherCombos = cartesianProduct(otherSets);
-            for (const otherCombo of otherCombos) {
-              const tuple: SingleValue[] = new Array(varNames.length);
-              tuple[leftIdx] = leftVal;
-              tuple[rightIdx] = rightVal;
-              for (let i = 0; i < otherVars.length; i++) {
-                tuple[otherVars[i]] = otherCombo[i];
-              }
-              result.push(tuple);
-            }
+  if (otherSets.some(domain => domain.length === 0) || pattern.type === 'none') return;
+  const compare = numericComparisons[pattern.type];
+
+  for (const left of leftNumbers) {
+    for (const right of rightNumbers) {
+      if (!compare(left, right)) continue;
+      const pair: SingleValue[] = new Array(varNames.length);
+      pair[leftIdx] = left;
+      pair[rightIdx] = right;
+      if (otherVars.length === 0) {
+        yield pair;
+      } else {
+        for (const extra of cartesianProduct(otherSets)) {
+          const tuple = pair.slice();
+          for (let i = 0; i < otherVars.length; i++) {
+            tuple[otherVars[i]] = extra[i];
           }
+          yield tuple;
         }
       }
     }
-  };
-  
-  switch (pattern.type) {
-    case 'less_than':
-      generatePairs((a, b) => a < b);
-      break;
-    case 'greater_than':
-      generatePairs((a, b) => a > b);
-      break;
-    case 'less_equal':
-      generatePairs((a, b) => a <= b);
-      break;
-    case 'greater_equal':
-      generatePairs((a, b) => a >= b);
-      break;
-    case 'not_equal':
-      generatePairs((a, b) => a !== b);
-      break;
-    default:
-      // Unknown pattern, return empty (will fall back to standard approach)
-      return [];
   }
-  
-  return result;
 }
 
-/**
- * Helper to generate cartesian product of number arrays
- */
-function cartesianProduct(arrays: number[][]): number[][] {
-  if (arrays.length === 0) return [[]];
-  if (arrays.some(arr => arr.length === 0)) return [];
-  
-  let result: number[][] = [[]];
-  for (const arr of arrays) {
-    const newResult: number[][] = [];
-    for (const existing of result) {
-      for (const value of arr) {
-        newResult.push([...existing, value]);
-      }
-    }
-    result = newResult;
-  }
-  return result;
-}
+const numericComparisons = {
+  less_than: (a: number, b: number) => a < b,
+  greater_than: (a: number, b: number) => a > b,
+  less_equal: (a: number, b: number) => a <= b,
+  greater_equal: (a: number, b: number) => a >= b,
+  not_equal: (a: number, b: number) => a !== b,
+};

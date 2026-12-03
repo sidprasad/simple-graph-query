@@ -31,3 +31,13 @@ jobs:
 
       - name: Build
         run: npm run build:full
+
+      - name: Check quantifier early exit within a 64 MiB V8 heap
+        timeout-minutes: 1
+        run: |
+          node --max-old-space-size=64 scripts/bench.mjs 2000 quant2_first
+          node --max-old-space-size=64 scripts/bench.mjs 2000 quant2_numeric_first
+
+      - name: Check the browser bundle in a sandboxed notebook iframe
+        if: matrix.node-version == '20.x'
+        run: node scripts/check-browser.mjs

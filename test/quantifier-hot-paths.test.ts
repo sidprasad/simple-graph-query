@@ -1,6 +1,6 @@
 import { SimpleGraphQueryEvaluator } from "../src";
 import { IAtom, IDataInstance, IRelation, IType } from "../src/types";
-import { Tuple } from "../src/ForgeExprEvaluator";
+import { ForgeExprEvaluator, Tuple } from "../src/ForgeExprEvaluator";
 import { tuples } from "./helpers";
 
 // Regression tests for the caches on the quantifier hot path: membership
@@ -235,5 +235,56 @@ describe("bound variables that shadow instance names", () => {
       "{x: Node | (some edge: Node | edge = x) and some x.^edge}"
     );
     expect(tuples(result, withOutgoingEdge)).toBe(true);
+  });
+});
+
+
+describe("quantifier enumeration", () => {
+  const evaluator = new SimpleGraphQueryEvaluator(graph(N, chain));
+
+  it("skips operator-free precedence levels when revisiting a body", () => {
+    // expr1 is the OR level. This query has no OR, even though its body is
+    // evaluated for every pair. Count dispatches independently of CPU speed.
+    const visits = jest.spyOn(ForgeExprEvaluator.prototype, "visitExpr1");
+    try {
+      expect(tuples(evaluator.evaluateExpression("{a, b: Node | a->b in edge}"),
+        chain.map(([a, b]) => [node(a), node(b)]))).toBe(true);
+      expect(visits.mock.calls.length).toBeLessThan(N);
+    } finally {
+      visits.mockRestore();
+    }
+  });
+
+  it("enumerates all columns in order and retains independent result tuples", () => {
+    const expected = [];
+    for (const x of [1, 2]) {
+      for (const y of [3, 4]) {
+        for (const z of [5, 6]) expected.push([x, y, z]);
+      }
+    }
+    expect(evaluator.evaluateExpression("{x: (1+2), y: (3+4), z: (5+6) | true}"))
+      .toEqual(expected);
+    expect(evaluator.evaluateExpression("sum disj x, y: (1+2+3) | x")).toBe(12);
+  });
+
+  it("places numeric comparison operands in their declared columns", () => {
+    // The numeric optimizer iterates the comparison operands first. Here the
+    // middle column must still range over its entire domain for each pair.
+    expect(evaluator.evaluateExpression("{x: (1+2), y: (3+4), z: (1+2) | z < x}"))
+      .toEqual([[2, 3, 1], [2, 4, 1]]);
+    expect(evaluator.evaluateExpression("{x: (1+2), y: none, z: (1+2) | z < x}"))
+      .toEqual([]);
+  });
+
+  it.each([
+    ["some x, y: Node | x = y or some Misspelled", true],
+    ["all x, y: Node | x != y and some Misspelled", false],
+    ["no x: none | some Misspelled", true],
+    ["lone disj x, y: (1+2) | x != y", false],
+    ["two disj x, y: (1+2) | x != y", true],
+    ["one disj x, y: (1+2) | x < y", true],
+  ] as const)("preserves short-circuit results and diagnostics for %s", (query, expected) => {
+    expect(evaluator.evaluateExpressionWithDiagnostics(query))
+      .toEqual({ value: expected, diagnostics: [] });
   });
 });
