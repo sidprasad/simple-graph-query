@@ -18,11 +18,22 @@ function checkEvaluator() {
     if (JSON.stringify(evaluator.evaluateExpression(query)) !== expected) {
       throw new Error("Incorrect numeric comprehension");
     }
+    const filtered = evaluator.evaluateExpression("{x,y: (1+2+3) | x=y and x=2}");
+    if (JSON.stringify(filtered) !== "[[2,2]]") throw new Error("Lost an equality filter");
     for (let i = 0; i < 2; i++) {
       const { value, diagnostics } = evaluator.evaluateExpressionWithDiagnostics("Missing");
       if (!Array.isArray(value) || value.length || diagnostics[0]?.name !== "Missing") {
         throw new Error("Missing unresolved-name diagnostic");
       }
+    }
+    const atoms = Array.from({ length: 200_000 }, (_, i) => {
+      const id = String(i);
+      return { id, type: "Int", label: id };
+    });
+    const int = { id: "Int", types: ["Int"], atoms, isBuiltin: true };
+    evaluator.datum = { ...datum, getAtoms: () => atoms, getTypes: () => [int], getAtomType: () => int };
+    if (evaluator.evaluateExpression("min[Int] = 0 and max[Int] = 199999") !== true) {
+      throw new Error("Incorrect extrema over a large integer domain");
     }
     parent.postMessage("passed", "*");
   } catch (error) {

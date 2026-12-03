@@ -55,3 +55,30 @@ describe("sgq-evaluator — `min`/`max` over numbers written as strings", () => 
     );
   });
 });
+
+describe("one-pass numeric aggregates", () => {
+  it("finds both extrema over 200,000 integers through the public evaluator", () => {
+    const atoms = Array.from({ length: 200_000 }, (_, i) => {
+      const id = String(i - 100_000);
+      return { id, type: "Int", label: id };
+    });
+    const type = { id: "Int", types: ["Int"], atoms, isBuiltin: true };
+    const ev = new SimpleGraphQueryEvaluator({
+      getTypes: () => [type], getRelations: () => [], getAtoms: () => atoms, getAtomType: () => type,
+    });
+    expect(ev.evaluateExpression("min[Int]")).toBe(-100_000);
+    expect(ev.evaluateExpression("max[Int]")).toBe(99_999);
+  });
+
+  it("preserves signed zero, infinities and late validation errors", () => {
+    const ev = new SimpleGraphQueryEvaluator(new TTTDataInstance());
+    expect(ev.evaluateExpression('min["0" + "-0"]')).toBe(-0);
+    expect(ev.evaluateExpression('max["-0" + "0"]')).toBe(0);
+    expect(ev.evaluateExpression('min["Infinity"]')).toBe(Infinity);
+    expect(ev.evaluateExpression('max["-Infinity"]')).toBe(-Infinity);
+    expect(errorMessage(ev.evaluateExpression('min["-Infinity" + "bad"]')))
+      .toContain('min expects all elements to be numbers, got: "bad"');
+    expect(errorMessage(ev.evaluateExpression('max["Infinity" + "bad"]')))
+      .toContain('max expects all elements to be numbers, got: "bad"');
+  });
+});

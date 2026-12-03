@@ -487,6 +487,9 @@ export class ForgeExprEvaluator
   > = new Map();
 
   private instanceData: IDataInstance;
+  // Label indexing pays off for repeated lookups within a single query.
+  private labelLookups = 0;
+  private labelsById?: Map<string, string>;
   
   // Cache for relation lookups to avoid O(n) scans
   private relationCache: Map<string, Tuple[]> | null = null;
@@ -651,28 +654,37 @@ export class ForgeExprEvaluator
     }).join("|");
   }
 
-  // helper function to get the label for a value (used for @: operator)
-  private getLabelForValue(value: SingleValue): SingleValue {
-    // For primitive values (numbers, booleans), the label is the value itself converted to string
-    if (typeof value === "number" || typeof value === "boolean") {
-      return String(value); // [SP: Labels are always strings, so convert numbers/booleans to strings]
+  evaluate(tree: ParseTree): EvalResult {
+    try {
+      return this.visit(tree);
+    } finally {
+      // Other caches live with the datum. This temporary index lives only
+      // for the query that uses it, including when label conversion throws.
+      this.labelsById = undefined;
+      this.labelLookups = 0;
     }
+  }
 
-    // For string values, try to find the corresponding atom and return its label
-    if (typeof value === "string") {
-      let atom: IAtom | undefined = this.instanceData.getAtoms().find(
-        (a) => a.id === value
-      );
-
-      if (atom) {
-        // If the atom has a label field, return it; otherwise return the ID
-        return atom.label !== undefined ? atom.label : atom.id;
+  private getLabelForValue(value: SingleValue): SingleValue {
+    if (typeof value !== "string") return String(value);
+    if (!this.labelsById) {
+      const atoms = this.instanceData.getAtoms();
+      // One-off literals and small projections need no index allocation.
+      if (++this.labelLookups < 8) {
+        const label = atoms.find(a => a.id === value)?.label;
+        return label === undefined ? value : label;
+      }
+      this.labelsById = new Map();
+      // Identity labels need no entry. Reverse order preserves find()'s
+      // first-match behavior even if a datum contains duplicate atom IDs.
+      for (let i = atoms.length - 1; i >= 0; i--) {
+        const { id, label } = atoms[i];
+        if (label === undefined || label === id) this.labelsById.delete(id);
+        else this.labelsById.set(id, label);
       }
     }
-
-    // Not an atom id. This is the normal case for a string literal — the label
-    // of `"Black"` is just `Black` — so it is not worth reporting.
-    return value;
+    const label = this.labelsById.get(value);
+    return label === undefined ? value : label;
   }
 
   // helper function to get the label as string (used for @: and @str: operators)
@@ -2707,42 +2719,36 @@ export class ForgeExprEvaluator
     operation: typeof SUPPORTED_SET_BUILTINS[number],
     args: EvalResult
   ): number {
-    // min, max and sum operate on a set of integers and return a single value.
-    // The argument should be a set (tuple array of arity 1) of numbers
-
-    let numbers: number[] = [];
-
-    if (isSingleValue(args)) {
-      numbers = [this.setOperandAsNumber(operation, args)];
-    } else if (isTupleArray(args)) {
-      // Extract numbers from the tuple array
-      for (const tuple of args) {
-        if (tuple.length !== 1) {
-          throw new Error(`${operation} expects a set of arity 1 (single column)`);
-        }
-        numbers.push(this.setOperandAsNumber(operation, tuple[0]));
-      }
-    } else {
-      throw new Error(`Expected a set of numbers for ${operation}`);
-    }
-
-    // The empty sum is 0. min and max of an empty set have no value at all,
-    // so they still refuse it.
-    if (operation === "sum") {
-      return numbers.reduce((total, value) => total + value, 0);
-    }
-
-    if (numbers.length === 0) {
+    const tuples = asTupleArray(args);
+    if (tuples.length === 0 && operation !== "sum") {
       throw new Error(`${operation} requires a non-empty set`);
     }
 
-    if (operation === "min") {
-      return Math.min(...numbers);
-    } else if (operation === "max") {
-      return Math.max(...numbers);
-    } else {
-      throw new Error(`Unsupported set operation: ${operation}`);
+    let combine: (a: number, b: number) => number;
+    let initial: number;
+    switch (operation) {
+      case "min":
+        combine = Math.min;
+        initial = Infinity;
+        break;
+      case "max":
+        combine = Math.max;
+        initial = -Infinity;
+        break;
+      case "sum":
+        combine = (a, b) => a + b;
+        initial = 0;
+        break;
+      default:
+        throw new Error(`Unsupported set operation: ${operation}`);
     }
+
+    return tuples.reduce((total, tuple) => {
+      if (tuple.length !== 1) {
+        throw new Error(`${operation} expects a set of arity 1 (single column)`);
+      }
+      return combine(total, this.setOperandAsNumber(operation, tuple[0]));
+    }, initial);
   }
 }
 
