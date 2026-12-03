@@ -35,6 +35,41 @@ also showed ANTLR visitor dispatch and child lookup among the hottest
 functions. The evaluator now remembers the end of each chain of single-child
 precedence rules and dispatches directly to the operator or operand.
 
+### Numeric equality, label lookups and extrema
+
+The numeric fast path accepts an equality when the entire predicate compares
+two distinct names from the current two-variable declaration and both domains
+contain only unary numbers. It inspects the parse tree, since concatenating
+token text makes `not x = y` and `notx = y` indistinguishable. With 300 Int
+atoms, `{x,y: Int | y=x}` fell from 157 ms on 3.3.1 to 1.7 ms (median of
+five fresh evaluations through the wrapper). Both versions consider the same
+90,000 candidates and return the same 300 ordered tuples.
+
+Label projections use scans for the first seven string lookups in a query.
+Subsequent lookups share a temporary map from atom IDs to differing labels.
+The evaluator drops the map when the query returns or throws. The measurements
+below use the wrapper in Chromium's sandboxed notebook iframe on an Apple M1.
+Each timing is the median of nine batches of five fresh evaluations after warm-up.
+
+| Atoms with distinct labels | `@:Node` on 3.3.1 | `@:Node` with index | Temporary index per evaluator |
+| ---: | ---: | ---: | ---: |
+| 200 | 0.24 ms | 0.12 ms | 3.5 KiB |
+| 500 | 0.36 ms | 0.14 ms | 7.0 KiB |
+| 1,000 | 1.22 ms | 0.18 ms | 14.0 KiB |
+
+For the heap measurement, a Chromium probe held the actual maps from 128
+evaluators per size and measured the change in used JS heap after releasing
+them and forcing GC. All map weak references cleared with their wrappers and
+query results still live. The sizes describe the maps alone. The graph, label
+strings and result tuples were already live in both measurements. Run the
+`labels`, `label_filter` and `numeric_equal` cases in the browser benchmark
+to time these paths on another device.
+
+`min[Int]` and `max[Int]` now validate and reduce their input with one
+accumulator. Both returned the correct extrema on 200,000 integers in the
+notebook iframe. Spreading that many values into a single Math call exceeded
+the engine's argument limit on 3.3.1.
+
 ### Where to spend the next performance effort
 
 1. **Plan sparse comprehensions from their input relation.** Authors can already

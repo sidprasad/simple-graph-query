@@ -1,4 +1,6 @@
-import { ExprContext } from "./forge-antlr/ForgeParser";
+import { ParseTree } from "antlr4ts/tree/ParseTree";
+import { TerminalNode } from "antlr4ts/tree/TerminalNode";
+import { ExprContext, Expr5Context, Expr6Context, ForgeParser } from "./forge-antlr/ForgeParser";
 import { cartesianProduct } from "./cartesianProduct";
 import type { Tuple, SingleValue } from "./ForgeExprEvaluator";
 
@@ -8,63 +10,63 @@ import type { Tuple, SingleValue } from "./ForgeExprEvaluator";
  */
 
 export interface NumericConstraintPattern {
-  type: 'less_than' | 'greater_than' | 'less_equal' | 'greater_equal' | 'not_equal' | 'none';
+  type: 'equal' | 'less_than' | 'greater_than' | 'less_equal' | 'greater_equal' | 'not_equal' | 'none';
   leftVar: string;
   rightVar: string;
 }
 
-/**
- * Detects if a constraint expression is a simple numeric comparison between two variables.
- * Currently detects patterns like: a < b, a > b, a <= b, a >= b, a != b
- * 
- * Note: Uses string matching on expression text which is simple but may miss expressions
- * with extra whitespace or parentheses. This is intentionally conservative - we prefer
- * to fall back to the standard approach rather than risk incorrect optimization.
- * 
- * @param constraintExpr The constraint expression to analyze
- * @param varNames The variable names in scope
- * @returns Pattern info if detected, null otherwise
- */
+// Follow only pass-through rules. Any operator, parentheses, call or binder
+// has multiple children, so it remains visible to the matcher.
+function firstBranchOrToken(node: ParseTree): ParseTree {
+  while (node.childCount === 1) node = node.getChild(0);
+  return node;
+}
+
+function boundNumericName(operand: ParseTree, varNames: string[]): string | undefined {
+  const token = firstBranchOrToken(operand);
+  if (!(token instanceof TerminalNode) || token.symbol.type !== ForgeParser.IDENTIFIER_TOK) return;
+  const name = token.text;
+  // visitName resolves these literals before consulting the environment.
+  if (name !== "true" && name !== "false" && varNames.includes(name)) return name;
+}
+
+/** Match the entire predicate before authorizing the evaluator to skip its body. */
 export function detectNumericComparisonPattern(
   constraintExpr: ExprContext,
   varNames: string[]
 ): NumericConstraintPattern | null {
-  // Parse the expression text to look for simple comparison patterns
-  const exprText = constraintExpr.text;
-  
-  // Check if this is a simple binary comparison between two variables
-  // Pattern: <varName1><compareOp><varName2> (no whitespace in text representation)
-  // Note: The AST text property concatenates tokens without whitespace
-  
-  // Try to extract comparison operator and operands
-  for (const leftVar of varNames) {
-    for (const rightVar of varNames) {
-      if (leftVar === rightVar) continue;
-      
-      // Check for different comparison operators (whitespace already removed in text)
-      if (exprText === `${leftVar}<${rightVar}`) {
-        return { type: 'less_than', leftVar, rightVar };
-      }
-      if (exprText === `${leftVar}>${rightVar}`) {
-        return { type: 'greater_than', leftVar, rightVar };
-      }
-      if (exprText === `${leftVar}<=${rightVar}`) {
-        return { type: 'less_equal', leftVar, rightVar };
-      }
-      if (exprText === `${leftVar}>=${rightVar}`) {
-        return { type: 'greater_equal', leftVar, rightVar };
-      }
-      if (exprText === `${leftVar}!=${rightVar}`) {
-        return { type: 'not_equal', leftVar, rightVar };
-      }
-      // Also check for negated equality: not a = b
-      if (exprText === `not${leftVar}=${rightVar}`) {
-        return { type: 'not_equal', leftVar, rightVar };
-      }
+  const body = firstBranchOrToken(constraintExpr);
+  const prefixNot = body instanceof Expr5Context && body.NEG_TOK()?.text === "not";
+  const comparison = prefixNot ? firstBranchOrToken(body.expr5()!) : body;
+  if (!(comparison instanceof Expr6Context)) return null;
+  const op = comparison.compareOp();
+  if (!op) return null;
+  const leftVar = boundNumericName(comparison.expr6()!, varNames);
+  const rightVar = boundNumericName(comparison.expr7()!, varNames);
+  if (leftVar === undefined || rightVar === undefined || leftVar === rightVar) return null;
+
+  const infixNegation = comparison.NEG_TOK();
+  if (prefixNot || infixNegation) {
+    // Preserve the existing fast paths for `not x = y` and `x != y`.
+    if (op.EQ_TOK() && (prefixNot ? !infixNegation : infixNegation?.text === "!")) {
+      return { type: "not_equal", leftVar, rightVar };
     }
+    return null;
   }
-  
-  return null;
+
+  switch (op.text) {
+    case "=":
+      // Equality is symmetric. Enumerate the two domains in declaration order
+      // even for y = x. Extra columns use the ordinary interpreter.
+      return varNames.length === 2
+        ? { type: "equal", leftVar: varNames[0], rightVar: varNames[1] }
+        : null;
+    case "<": return { type: "less_than", leftVar, rightVar };
+    case ">": return { type: "greater_than", leftVar, rightVar };
+    case "<=": return { type: "less_equal", leftVar, rightVar };
+    case ">=": return { type: "greater_equal", leftVar, rightVar };
+    default: return null;
+  }
 }
 
 /**
@@ -160,6 +162,7 @@ export function* generateOptimizedNumericCombinations(
 }
 
 const numericComparisons = {
+  equal: (a: number, b: number) => a === b,
   less_than: (a: number, b: number) => a < b,
   greater_than: (a: number, b: number) => a > b,
   less_equal: (a: number, b: number) => a <= b,

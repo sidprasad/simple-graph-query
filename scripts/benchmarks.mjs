@@ -4,7 +4,7 @@ function makeInstance(n, degree) {
   const edge = [];
   const id = [];
   for (let i = 0; i < n; i++) {
-    nodes.push({ _: "atom", id: `N${i}`, label: `N${i}`, type: "Node" });
+    nodes.push({ _: "atom", id: `N${i}`, label: `node ${i}`, type: "Node" });
     ints.push({ _: "atom", id: String(i), label: String(i), type: "Int" });
     id.push({ atoms: [`N${i}`, String(i)], types: ["Node", "Int"] });
     for (let d = 1; d <= degree; d++) {
@@ -30,6 +30,9 @@ function makeInstance(n, degree) {
 
 const QUERIES = {
   join: "Node.edge",
+  labels: "@:Node",
+  label_filter: '{x: Node | @:x = "node 0"}',
+  numeric_equal: "{x,y: Int | x=y}",
   closure: "^edge",
   setops: "(edge + ~edge) - (edge & ~edge)",
   quant1: "all x: Node | some x.edge",

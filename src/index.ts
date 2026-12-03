@@ -173,7 +173,7 @@ export class SimpleGraphQueryEvaluator {
 
     try {
 
-      let result: EvalResult | undefined = evaluator.visit(tree);
+      const result = evaluator.evaluate(tree);
 
       this.lastDiagnostics = evaluator.getDiagnostics();
       // ensure we're visiting an ExprContext
